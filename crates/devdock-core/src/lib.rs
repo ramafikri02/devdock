@@ -48,9 +48,8 @@ use crate::process_manager::{
     AutoRestartPolicy, ProcessEventListener, ProcessManager, DEFAULT_STOP_GRACE_PERIOD,
 };
 use crate::proxy::{
-    format_local_domain_url, open_url_in_browser, preview_hosts_sync_at, service_domain_slug,
-    sync_hosts_file_elevated, system_hosts_path, LocalDomainProxy, DEFAULT_PROXY_FALLBACK_PORT,
-    DEFAULT_PROXY_PREFERRED_PORT,
+    open_url_in_browser, preview_hosts_sync_at, sync_hosts_file_elevated, system_hosts_path,
+    LocalDomainProxy, DEFAULT_PROXY_FALLBACK_PORT, DEFAULT_PROXY_PREFERRED_PORT,
 };
 use crate::quick_actions::{
     detect_tools, open_folder_in_editor, open_folder_in_file_manager, open_folder_in_terminal,
@@ -1340,22 +1339,50 @@ impl DevDockCore {
 
     pub fn service_browser_url(&self, service_id: &str) -> CoreResult<String> {
         let svc = self.get_service(service_id)?;
+        let processes: Vec<_> = self
+            .list_processes()
+            .into_iter()
+            .filter(|process| process.service_id == svc.id && process.status.is_active())
+            .collect();
+        let mut listening_ports = std::collections::BTreeSet::new();
+        if !processes.is_empty() {
+            let snapshot = PortManager::inspect_listening_ports(&[], &processes)?;
+            listening_ports.extend(
+                snapshot
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.is_devdock)
+                    .map(|entry| entry.port),
+            );
+        }
+        let port = match (listening_ports.len(), svc.port) {
+            (0, Some(configured)) => configured,
+            (_, Some(configured)) if listening_ports.contains(&configured) => configured,
+            (1, _) => *listening_ports.first().expect("one listening port"),
+            (0, None) => {
+                return Err(CoreError::Validation(format!(
+                    "No port detected for '{}'. Start its server or set its port in DevDock.",
+                    svc.name
+                )));
+            }
+            _ => {
+                return Err(CoreError::Validation(format!(
+                    "'{}' is listening on multiple ports. Set the intended service port in DevDock.",
+                    svc.name
+                )));
+            }
+        };
+
         let proxy_status = self.proxy.status();
         if proxy_status.running {
             if let Some(route) = proxy_status
                 .routes
                 .into_iter()
-                .find(|r| r.service_id == svc.id)
+                .find(|r| r.service_id == svc.id && r.target_port == port)
             {
                 return Ok(route.url);
             }
-            if let Some(port) = svc.port {
-                let slug = service_domain_slug(&svc.name);
-                let bound = proxy_status.bound_port.unwrap_or(port);
-                return Ok(format_local_domain_url(&format!("{slug}.localhost"), bound));
-            }
         }
-        let port = svc.port.unwrap_or(3000);
         Ok(format!("http://localhost:{port}"))
     }
 

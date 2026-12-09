@@ -107,6 +107,16 @@ impl PortManager {
             }
         }
 
+        #[cfg(windows)]
+        let parent_by_pid: HashMap<u32, u32> = if proc_by_pid.is_empty() {
+            HashMap::new()
+        } else {
+            crate::monitor::collect_os_process_stats()
+                .into_iter()
+                .map(|process| (process.pid, process.ppid))
+                .collect()
+        };
+
         let mut services_by_port: HashMap<u16, Vec<&Service>> = HashMap::new();
         for svc in services {
             if let Some(port) = svc.port {
@@ -118,7 +128,12 @@ impl PortManager {
         let mut conflict_ports: HashSet<u16> = HashSet::new();
 
         for raw in raw_entries {
-            let matched_proc = find_devdock_owner_for_pid(raw.pid, &proc_by_pid);
+            let matched_proc = find_devdock_owner_for_pid(
+                raw.pid,
+                &proc_by_pid,
+                #[cfg(windows)]
+                &parent_by_pid,
+            );
             let assigned_services = services_by_port
                 .get(&raw.port)
                 .cloned()
@@ -347,9 +362,22 @@ fn is_unix_pid_alive(pid: i32) -> bool {
 fn find_devdock_owner_for_pid<'a>(
     pid: u32,
     proc_by_pid: &HashMap<u32, &'a ProcessInfo>,
+    #[cfg(windows)] parent_by_pid: &HashMap<u32, u32>,
 ) -> Option<&'a ProcessInfo> {
     if let Some(p) = proc_by_pid.get(&pid) {
         return Some(*p);
+    }
+
+    #[cfg(windows)]
+    {
+        // Package managers launch the listening server as a child of the tracked process.
+        let mut pid = pid;
+        for _ in 0..parent_by_pid.len() {
+            pid = *parent_by_pid.get(&pid)?;
+            if let Some(process) = proc_by_pid.get(&pid) {
+                return Some(*process);
+            }
+        }
     }
 
     // On Unix, DevDock spawns each script in its own process group (pgid == root pid).
@@ -433,7 +461,7 @@ fn list_os_listening_ports() -> CoreResult<Vec<RawListeningPort>> {
 #[cfg(windows)]
 fn list_os_listening_ports() -> CoreResult<Vec<RawListeningPort>> {
     let output = Command::new("netstat")
-        .args(["-ano", "-p", "tcp"])
+        .arg("-ano")
         .stdin(Stdio::null())
         .output();
 
@@ -447,7 +475,7 @@ fn list_os_listening_ports() -> CoreResult<Vec<RawListeningPort>> {
 
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 5 || !parts[3].eq_ignore_ascii_case("LISTENING") {
+        if parts.len() < 5 || parts[0] != "TCP" || !parts[3].eq_ignore_ascii_case("LISTENING") {
             continue;
         }
         let Ok(pid) = parts[4].parse::<u32>() else {

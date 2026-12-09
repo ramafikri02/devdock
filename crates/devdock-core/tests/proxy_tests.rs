@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn host_path() -> String {
@@ -176,4 +178,69 @@ fn domain_slug_and_hosts_file_builder_are_clean_and_idempotent() {
     assert!(!twice.contains("lms-backend.localhost"));
     assert!(twice.contains("127.0.0.1\tapi.localhost"));
     assert!(twice.contains("127.0.0.1\tlocalhost"));
+}
+
+#[cfg(unix)]
+#[test]
+fn browser_url_uses_the_running_services_listener_in_auto_mode() {
+    let tmp = TempDir::new().unwrap();
+    let core = DevDockCore::in_memory_for_tests(&host_path()).unwrap();
+    fs::write(
+        tmp.path().join("package.json"),
+        r#"{"name":"browser-api","scripts":{"dev":"node server.js"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("server.js"),
+        "const server = require('node:http').createServer();\n\
+         server.listen(0, '127.0.0.1', () => {\n\
+           require('node:fs').writeFileSync('port', String(server.address().port));\n\
+         });",
+    )
+    .unwrap();
+
+    let project = core.register_folder_as_project(tmp.path(), None).unwrap();
+    let service_id = &project.services[0].id;
+    assert_eq!(core.get_service(service_id).unwrap().port, None);
+    let process = core.run_service_script(service_id, "dev").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let port = loop {
+        if let Some(port) = fs::read_to_string(tmp.path().join("port"))
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+        {
+            break port;
+        }
+        assert!(Instant::now() < deadline, "server did not report its port");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let expected = format!("http://localhost:{port}");
+    assert_eq!(core.service_browser_url(service_id).unwrap(), expected);
+
+    let unrelated = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let configured_port = unrelated.local_addr().unwrap().port();
+    core.set_service_port(service_id, Some(configured_port))
+        .unwrap();
+    assert_eq!(core.service_browser_url(service_id).unwrap(), expected);
+
+    let proxy_port = core.start_proxy_on_port(0).unwrap().bound_port.unwrap();
+    assert_eq!(core.service_browser_url(service_id).unwrap(), expected);
+    core.set_service_port(service_id, Some(port)).unwrap();
+    core.sync_proxy_routes().unwrap();
+    assert_eq!(
+        core.service_browser_url(service_id).unwrap(),
+        format!("http://browser-api.localhost:{proxy_port}")
+    );
+    core.stop_proxy().unwrap();
+
+    core.set_service_port(service_id, Some(configured_port))
+        .unwrap();
+    core.stop_process(&process.id).unwrap();
+    assert_eq!(
+        core.service_browser_url(service_id).unwrap(),
+        format!("http://localhost:{configured_port}")
+    );
+    core.set_service_port(service_id, None).unwrap();
+    assert!(core.service_browser_url(service_id).is_err());
 }

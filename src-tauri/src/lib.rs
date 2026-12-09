@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub struct WatcherState {
     watcher: RecommendedWatcher,
@@ -294,6 +295,13 @@ fn build_tray_menu(app: &AppHandle, core: &DevDockCore) -> tauri::Result<Menu<ta
                     if running_in_proj > 0 {
                         sub.append(&MenuItem::with_id(
                             app,
+                            format!("tray:proj:restart:{}", proj.id),
+                            "Restart All",
+                            true,
+                            None::<&str>,
+                        )?)?;
+                        sub.append(&MenuItem::with_id(
+                            app,
                             format!("tray:proj:stop:{}", proj.id),
                             "Stop All",
                             true,
@@ -419,7 +427,18 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
     }
 
     if let Some(svc_id) = id.strip_prefix("tray:svc:browser:") {
-        let _ = core.open_service_quick_action(svc_id, QuickActionTarget::Browser);
+        let svc_id = svc_id.to_string();
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = core.open_service_quick_action(&svc_id, QuickActionTarget::Browser)
+            {
+                app.dialog()
+                    .message(error.to_string())
+                    .title("Could not open service in browser")
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
+        });
         return;
     }
 
@@ -427,6 +446,14 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         let proj_id = proj_id.to_string();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = core.start_project_all(&proj_id);
+        });
+        return;
+    }
+
+    if let Some(proj_id) = id.strip_prefix("tray:proj:restart:") {
+        let proj_id = proj_id.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = core.restart_project_all(&proj_id);
         });
         return;
     }
